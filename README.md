@@ -11,7 +11,7 @@
 ## نصب
 
 ```bash
-bash <(curl -sL https://raw.githubusercontent.com/MHShokuhi/wgcf-wireproxy-installer/main/install.sh)
+sudo bash <(curl -sL https://raw.githubusercontent.com/MHShokuhi/wgcf-wireproxy-installer/main/install.sh)
 ```
 ## تصویر منو اصلی
 
