@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-set -euo pipefail
+set -Eeuo pipefail
 
 # =====================================================
 # WGCF + WireProxy Installer
@@ -8,11 +8,12 @@ set -euo pipefail
 #
 # Optional non-interactive overrides:
 #   SOCKS_PORT=40000
-#   ACTION=install|uninstall
+#   ACTION=install|uninstall        (also accepts 1, 2, update, reconfigure)
 #   WARP_REUSE=yes|no
 #   FORCE_UNINSTALL=1
-#   WGCF_VERSION=2.2.25
-#   WIREPROXY_VERSION=<exact release tag>
+#   WGCF_VERSION=<version>          (leading "v" optional)
+#   WIREPROXY_VERSION=<version>     (leading "v" optional)
+#   SKIP_VERIFY=1                   (install without checksum verification)
 #
 # =====================================================
 
@@ -50,7 +51,21 @@ SERVICE_FILE="/etc/systemd/system/wireproxy.service"
 WATCHER_SERVICE="/etc/systemd/system/wireproxy-watcher.service"
 WATCHER_TIMER="/etc/systemd/system/wireproxy-watcher.timer"
 
+# Legacy timer-based watcher; kept only to detect and remove old installs.
+
 HEALTH_CHECK_SCRIPT="${CONFIG_DIR}/wireproxy-watcher.sh"
+
+WIREPROXY_USER="wireproxy"
+MARKER_FILE="${CONFIG_DIR}/.installer-managed"
+LOCK_FILE="/run/wgcf-wireproxy-installer.lock"
+
+BACKUP_DIR=""
+RUN_CMD_OUTPUT=""
+HAD_INSTALLATION=false
+ROLLBACK_NEEDED=false
+INSTALL_COMPLETE=false
+WIREPROXY_WAS_ACTIVE=false
+WATCHER_WAS_ACTIVE=false
 
 # --------------------------
 # Error handling
@@ -64,7 +79,10 @@ cleanup_error() {
     if [[ -n "${STEP}" ]]; then
         echo
         echo -e "${RED}[ERROR] Failed during: ${STEP}${RESET}"
-        echo "Fix the structural issue and re-run the script."
+        if [[ -n "${BASH_COMMAND:-}" ]]; then
+            echo "Failing command: ${BASH_COMMAND}"
+        fi
+        echo "Check the output above, fix the issue and re-run the script."
     fi
 
     exit "$exit_code"
@@ -76,11 +94,24 @@ cleanup_tmp() {
     fi
 }
 
-trap cleanup_error ERR
-trap cleanup_tmp EXIT
+cleanup_exit() {
+    if declare -F rollback_install >/dev/null 2>&1; then
+        rollback_install
+    fi
 
-# Restrict permissions on newly generated keys and configs.
-umask 077
+    if [[ -n "${RUN_CMD_OUTPUT:-}" && -f "${RUN_CMD_OUTPUT}" ]]; then
+        rm -f "$RUN_CMD_OUTPUT" || true
+    fi
+
+    rm -f "${WGCF_BIN}.new" "${WIREPROXY_BIN}.new" || true
+    rm -f "${WIREPROXY_CONFIG}.new" "${HEALTH_CHECK_SCRIPT}.new" || true
+    rm -f "${SERVICE_FILE}.new" "${WATCHER_SERVICE}.new" || true
+
+    cleanup_tmp
+}
+
+trap cleanup_error ERR
+trap cleanup_exit EXIT
 
 # --------------------------
 # UI helpers
@@ -142,11 +173,18 @@ error() {
 # --------------------------
 # Generic helpers
 # --------------------------
+have_tty() {
+    { : </dev/tty; } 2>/dev/null
+}
+
+# Prompt only when a real terminal is available; never consume piped stdin.
 read_tty() {
-    if [[ -e /dev/tty ]]; then
-        read "$@" </dev/tty
+    if have_tty; then
+        read -r "$@" </dev/tty
+    elif [[ -t 0 ]]; then
+        read -r "$@"
     else
-        read "$@"
+        return 1
     fi
 }
 
@@ -157,7 +195,9 @@ validate_port() {
 }
 
 existing_installation() {
-    [[ -f "$SERVICE_FILE" ||
+    [[ -f "$MARKER_FILE" ||
+       -d "$CONFIG_DIR" ||
+       -f "$SERVICE_FILE" ||
        -f "$WATCHER_SERVICE" ||
        -f "$WATCHER_TIMER" ||
        -f "$WIREPROXY_BIN" ]]
@@ -167,29 +207,23 @@ existing_installation() {
 github_asset_digest() {
     local json="$1" asset="$2"
 
-    printf '%s\n' "$json" | awk -v want="$asset" '
-        /"name"[[:space:]]*:/ {
-            value = $0
-            sub(/.*"name"[[:space:]]*:[[:space:]]*"/, "", value)
-            sub(/".*/, "", value)
-            current = value
-        }
-        /"digest"[[:space:]]*:/ && current == want {
-            value = $0
-            sub(/.*"digest"[[:space:]]*:[[:space:]]*"/, "", value)
-            sub(/".*/, "", value)
-            print value
-            exit
-        }
-    '
+    printf '%s\n' "$json" |
+        jq -r --arg name "$asset" \
+            '.assets[] | select(.name == $name) | .digest // empty'
 }
 
 verify_sha256() {
     local file="$1" digest="${2:-}" expected actual
 
-    if [[ "$digest" != sha256:* ]]; then
-        warn "No SHA256 digest available for $(basename "$file"); skipping verification."
-        return 0
+    if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+
+        if [[ "${SKIP_VERIFY:-0}" == "1" ]]; then
+            warn "No valid SHA256 digest for $(basename "$file"); skipping (SKIP_VERIFY=1)."
+            return 0
+        fi
+
+        error "No valid SHA256 digest for $(basename "$file"). Set SKIP_VERIFY=1 to install unverified."
+        return 1
     fi
 
     expected="${digest#sha256:}"
@@ -203,6 +237,120 @@ verify_sha256() {
     success "Checksum verified for $(basename "$file")."
 }
 
+backup_file() {
+    local src="$1" dest
+
+    [[ -f "$src" ]] || return 0
+
+    dest="${BACKUP_DIR}/$(basename "$src")"
+
+    [[ -e "$dest" ]] && return 0
+
+    cp -p "$src" "$dest"
+}
+
+backup_account() {
+    [[ -f "${CONFIG_DIR}/wgcf-account.toml" ]] || return 0
+
+    local backup
+    backup="/root/wgcf-account.$(date +%Y%m%d-%H%M%S)-$$.toml"
+
+    install -m 600 "${CONFIG_DIR}/wgcf-account.toml" "$backup"
+    info "WARP account backed up to ${backup}"
+}
+
+# Best-effort restore of the previous installation after a failed update.
+rollback_install() {
+    [[ "${ROLLBACK_NEEDED}" == true && "${INSTALL_COMPLETE}" != true ]] || return 0
+
+    trap - ERR
+    set +e
+
+    warn "Installation failed. Restoring the previous WireProxy setup..."
+
+    if [[ -n "${BACKUP_DIR}" && -d "${BACKUP_DIR}" ]]; then
+
+        local name
+
+        for name in wgcf-account.toml wgcf-profile.conf wireproxy.conf; do
+            if [[ -f "${BACKUP_DIR}/${name}" ]]; then
+                cp -p "${BACKUP_DIR}/${name}" "${CONFIG_DIR}/${name}" || true
+            fi
+        done
+
+        for name in wireproxy.service wireproxy-watcher.service; do
+            if [[ -f "${BACKUP_DIR}/${name}" ]]; then
+                cp -p "${BACKUP_DIR}/${name}" "/etc/systemd/system/${name}" || true
+            fi
+        done
+
+        local bin
+
+        for bin in wgcf wireproxy; do
+            if [[ -f "${BACKUP_DIR}/${bin}" ]]; then
+                install -m 0755 "${BACKUP_DIR}/${bin}" "/usr/local/bin/${bin}" || true
+            fi
+        done
+    fi
+
+    systemctl daemon-reload >/dev/null 2>&1 || true
+
+    if [[ "${WIREPROXY_WAS_ACTIVE}" == true ]]; then
+        systemctl start wireproxy.service >/dev/null 2>&1 || true
+    fi
+
+    if [[ "${WATCHER_WAS_ACTIVE}" == true ]]; then
+        systemctl start wireproxy-watcher.service >/dev/null 2>&1 || true
+    fi
+
+    if [[ "${WIREPROXY_WAS_ACTIVE}" == true ]] &&
+        systemctl is-active --quiet wireproxy.service; then
+        success "Previous WireProxy service restored."
+    else
+        warn "Previous services could not be restored automatically; re-run the installer to retry."
+    fi
+
+    ROLLBACK_NEEDED=false
+}
+
+normalize_version() {
+    local value="${1#v}"
+
+    if [[ ! "$value" =~ ^[0-9][0-9A-Za-z._-]*$ ]]; then
+        return 1
+    fi
+
+    printf '%s' "$value"
+}
+
+fetch_release_json() {
+    local repo="$1" tag="$2" url
+
+    if [[ "$tag" == "latest" ]]; then
+        url="https://api.github.com/repos/${repo}/releases/latest"
+    else
+        url="https://api.github.com/repos/${repo}/releases/tags/${tag}"
+    fi
+
+    curl -fsSL \
+        --connect-timeout 10 \
+        --max-time 30 \
+        --retry 3 \
+        "$url"
+}
+
+release_tag() {
+    printf '%s\n' "$1" | jq -r '.tag_name // empty'
+}
+
+is_elf_executable() {
+    local type
+
+    type=$(file -b "$1" 2>/dev/null) || return 1
+
+    [[ "$type" == ELF*executable* ]]
+}
+
 # --------------------------
 # Command runner
 # --------------------------
@@ -211,7 +359,10 @@ spinner() {
     local delay=0.1
     local spinstr='|/-\'
 
-    while ps -p "$pid" >/dev/null 2>&1; do
+    # No spinner when output is not a terminal; wait() in run_cmd still blocks.
+    [[ -t 1 ]] || return 0
+
+    while kill -0 "$pid" 2>/dev/null; do
         local temp=${spinstr#?}
         printf " [%c]  " "$spinstr"
         spinstr=$temp${spinstr%"$temp"}
@@ -228,6 +379,7 @@ run_cmd() {
 
     local output_file
     output_file=$(mktemp)
+    RUN_CMD_OUTPUT="$output_file"
 
     printf '%s➜%s %s ... ' "$BLUE" "$RESET" "$msg"
 
@@ -241,6 +393,7 @@ run_cmd() {
     if wait "$pid"; then
         echo -e "${GREEN}Done${RESET}"
         rm -f "$output_file"
+        RUN_CMD_OUTPUT=""
         return 0
     else
         exit_code=$?
@@ -251,7 +404,8 @@ run_cmd() {
         tail -n 30 "$output_file" || true
 
         rm -f "$output_file"
-        return "$exit_code"
+        RUN_CMD_OUTPUT=""
+        exit "$exit_code"
     fi
 }
 
@@ -275,9 +429,18 @@ if ! command -v systemctl >/dev/null 2>&1; then
     exit 1
 fi
 
-if ! id nobody >/dev/null 2>&1 || ! getent group nogroup >/dev/null 2>&1; then
-    error "Required nobody:nogroup account/group not found."
+if [[ ! -d /run/systemd/system ]]; then
+    error "systemd does not appear to be running (required for install and uninstall)."
     exit 1
+fi
+
+# Prevent two concurrent runs from corrupting the same files.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        error "Another instance of the installer is already running."
+        exit 1
+    fi
 fi
 
 # --------------------------
@@ -305,52 +468,70 @@ case "$ARCH" in
 esac
 
 # --------------------------
+# Normalize ACTION
+# --------------------------
+ACTION="${ACTION:-}"
+
+case "$ACTION" in
+    "")
+        ;;
+    1|install|update|reconfigure)
+        ACTION="install"
+        ;;
+    2|uninstall)
+        ACTION="uninstall"
+        ;;
+    *)
+        error "Invalid ACTION: ${ACTION} (expected install or uninstall)."
+        exit 1
+        ;;
+esac
+
+# --------------------------
 # Existing installation detection
 # --------------------------
-if [[ "${ACTION:-}" =~ ^(uninstall|2)$ ]] && ! existing_installation; then
+welcome_banner
+
+if [[ "$ACTION" == "uninstall" ]] && ! existing_installation; then
     error "No existing installation found to uninstall."
     exit 1
 fi
 
 if existing_installation; then
 
-    welcome_banner
+    HAD_INSTALLATION=true
 
     warn "An existing WireProxy setup was found."
 
-    echo -e "1) ${GREEN}Update / Reconfigure${RESET}"
-    echo -e "2) ${RED}Uninstall WireProxy & WGCF${RESET}"
-    echo
+    if [[ "$ACTION" == "uninstall" ]]; then
+        CHOICE=2
+    elif [[ "$ACTION" == "install" ]]; then
+        CHOICE=1
+    else
+        echo -e "1) ${GREEN}Update / Reconfigure${RESET}"
+        echo -e "2) ${RED}Uninstall WireProxy & WGCF${RESET}"
+        echo
 
-    CHOICE="${ACTION:-}"
-
-    case "$CHOICE" in
-        1|install|update|reconfigure)
-            CHOICE=1
-            ;;
-        2|uninstall)
-            CHOICE=2
-            ;;
-        "")
-            read_tty -rp "Select an option [1-2]: " CHOICE
-
-            if [[ "$CHOICE" != "1" && "$CHOICE" != "2" ]]; then
-                error "Invalid option: ${CHOICE}"
-                exit 1
-            fi
-            ;;
-        *)
-            error "Invalid ACTION: ${CHOICE}"
+        if ! read_tty -rp "Select an option [1-2]: " CHOICE; then
+            error "No terminal available; set ACTION=install or ACTION=uninstall."
             exit 1
-            ;;
-    esac
+        fi
+
+        if [[ "$CHOICE" != "1" && "$CHOICE" != "2" ]]; then
+            error "Invalid option: ${CHOICE}"
+            exit 1
+        fi
+    fi
 
     echo
 
     if [[ "$CHOICE" == "2" ]]; then
 
         if [[ "${FORCE_UNINSTALL:-0}" != "1" ]]; then
-            read_tty -rp "Really remove WireProxy, WGCF and all configuration? [y/N]: " CONFIRM
+            if ! read_tty -rp "Really remove WireProxy, WGCF and all configuration? [y/N]: " CONFIRM; then
+                error "No terminal available; set FORCE_UNINSTALL=1 to uninstall non-interactively."
+                exit 1
+            fi
 
             if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
                 info "Uninstall cancelled."
@@ -363,11 +544,7 @@ if existing_installation; then
         section_header "Starting uninstallation process"
 
         # Back up the WARP account before deleting it.
-        if [[ -f "${CONFIG_DIR}/wgcf-account.toml" ]]; then
-            ACCOUNT_BACKUP="/root/wgcf-account.$(date +%Y%m%d-%H%M%S).toml"
-            install -m 600 "${CONFIG_DIR}/wgcf-account.toml" "$ACCOUNT_BACKUP"
-            info "WARP account backed up to ${ACCOUNT_BACKUP}"
-        fi
+        backup_account
 
         # Stop and disable all related services.
         systemctl disable --now wireproxy-watcher.timer \
@@ -386,12 +563,14 @@ if existing_installation; then
         run_cmd "Reloading systemd daemon" systemctl daemon-reload
 
         # Remove binaries.
-        if [[ -f "$WIREPROXY_BIN" ]]; then
-            run_cmd "Removing WireProxy binary" rm -f "$WIREPROXY_BIN"
+        if [[ -f "$WIREPROXY_BIN" || -f "${WIREPROXY_BIN}.new" ]]; then
+            run_cmd "Removing WireProxy binary" \
+                rm -f "$WIREPROXY_BIN" "${WIREPROXY_BIN}.new"
         fi
 
-        if [[ -f "$WGCF_BIN" ]]; then
-            run_cmd "Removing WGCF binary" rm -f "$WGCF_BIN"
+        if [[ -f "$WGCF_BIN" || -f "${WGCF_BIN}.new" ]]; then
+            run_cmd "Removing WGCF binary" \
+                rm -f "$WGCF_BIN" "${WGCF_BIN}.new"
         fi
 
         # Remove configuration and private keys.
@@ -400,8 +579,10 @@ if existing_installation; then
                 rm -rf "$CONFIG_DIR"
         fi
 
-        systemctl reset-failed wireproxy.service wireproxy-watcher.service \
-            wireproxy-watcher.timer >/dev/null 2>&1 || true
+        if id -u "$WIREPROXY_USER" >/dev/null 2>&1; then
+            userdel "$WIREPROXY_USER" >/dev/null 2>&1 || true
+            groupdel "$WIREPROXY_USER" >/dev/null 2>&1 || true
+        fi
 
         echo
         line
@@ -415,8 +596,6 @@ fi
 # --------------------------
 # Welcome
 # --------------------------
-welcome_banner
-
 info "This installer will set up:"
 echo
 printf '  %s✔%s WGCF (Cloudflare WARP CLI)\n' "$GREEN" "$RESET"
@@ -428,8 +607,8 @@ printf '  %s✔%s Persistent tunnel health watcher\n' "$GREEN" "$RESET"
 printf '  %s✔%s Automatic recovery on connection failure\n' "$GREEN" "$RESET"
 echo
 
-if [[ -e /dev/tty ]]; then
-    read_tty -rp "Press ENTER to continue..."
+if have_tty; then
+    read_tty -rp "Press ENTER to continue..." || true
 fi
 
 echo
@@ -444,8 +623,7 @@ if [[ -f "$WIREPROXY_CONFIG" ]]; then
             "$WIREPROXY_CONFIG" | sed -n '1p'
     )
 
-    if [[ "$EXISTING_PORT" =~ ^[0-9]{1,5}$ ]] &&
-       (( 10#$EXISTING_PORT >= 1024 && 10#$EXISTING_PORT <= 65535 )); then
+    if validate_port "$EXISTING_PORT"; then
         DEFAULT_PORT=$((10#$EXISTING_PORT))
     fi
 fi
@@ -493,6 +671,18 @@ echo
 # --------------------------
 STEP="Preparing existing installation"
 
+if systemctl is-active --quiet wireproxy.service; then
+    WIREPROXY_WAS_ACTIVE=true
+fi
+
+if systemctl is-active --quiet wireproxy-watcher.service; then
+    WATCHER_WAS_ACTIVE=true
+fi
+
+if [[ "$HAD_INSTALLATION" == true ]]; then
+    ROLLBACK_NEEDED=true
+fi
+
 systemctl disable --now wireproxy-watcher.timer \
     >/dev/null 2>&1 || true
 
@@ -501,16 +691,6 @@ systemctl stop wireproxy-watcher.service \
 
 systemctl stop wireproxy.service \
     >/dev/null 2>&1 || true
-
-# Ensure the selected port is free before deploying anything.
-STEP="Checking SOCKS5 port availability"
-
-if command -v ss >/dev/null 2>&1; then
-    if [[ -n "$(ss -ltnH "sport = :${SOCKS_PORT}" 2>/dev/null || true)" ]]; then
-        error "TCP port ${SOCKS_PORT} is already in use. Choose another port."
-        exit 1
-    fi
-fi
 
 # --------------------------
 # Install dependencies
@@ -524,7 +704,19 @@ run_cmd "Updating package lists" \
 
 run_cmd "Installing essential packages" \
     env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
-    apt-get install -y curl wget tar ca-certificates ncurses-bin file iproute2
+    apt-get install -y curl tar ca-certificates ncurses-bin file iproute2 jq
+
+# Ensure the selected port is free before deploying anything.
+STEP="Checking SOCKS5 port availability"
+
+if ! command -v ss >/dev/null 2>&1; then
+    warn "ss is not available; skipping port availability check."
+elif ! SS_OUTPUT=$(ss -ltnH "sport = :${SOCKS_PORT}" 2>&1); then
+    warn "Unable to check port ${SOCKS_PORT}: ${SS_OUTPUT}"
+elif [[ -n "$SS_OUTPUT" ]]; then
+    error "TCP port ${SOCKS_PORT} is already in use. Choose another port."
+    exit 1
+fi
 
 # --------------------------
 # Prepare temporary directory
@@ -532,9 +724,23 @@ run_cmd "Installing essential packages" \
 STEP="Preparing installation workspace"
 
 TMP_DIR=$(mktemp -d)
+BACKUP_DIR="${TMP_DIR}/backup"
+mkdir -p "$BACKUP_DIR"
 
-mkdir -p "$CONFIG_DIR"
-chmod 755 "$CONFIG_DIR"
+# Dedicated unprivileged account for the proxy service.
+if ! getent group "$WIREPROXY_USER" >/dev/null 2>&1; then
+    run_cmd "Creating WireProxy system group" \
+        groupadd --system "$WIREPROXY_USER"
+fi
+
+if ! id -u "$WIREPROXY_USER" >/dev/null 2>&1; then
+    run_cmd "Creating WireProxy system user" \
+        useradd --system --gid "$WIREPROXY_USER" --no-create-home \
+        --shell "$(command -v nologin || printf /bin/false)" \
+        "$WIREPROXY_USER"
+fi
+
+install -d -m 750 -o root -g "$WIREPROXY_USER" "$CONFIG_DIR"
 
 # --------------------------
 # Install WGCF
@@ -547,9 +753,7 @@ WGCF_RELEASE_JSON=""
 
 if [[ -n "${WGCF_VERSION:-}" ]]; then
 
-    WGCF_VERSION="${WGCF_VERSION#v}"
-
-    if [[ -z "$WGCF_VERSION" ]]; then
+    if ! WGCF_VERSION=$(normalize_version "$WGCF_VERSION"); then
         error "Invalid WGCF_VERSION."
         exit 1
     fi
@@ -558,23 +762,13 @@ if [[ -n "${WGCF_VERSION:-}" ]]; then
 
 else
 
-    if ! WGCF_RELEASE_JSON=$(
-        curl -fsSL \
-            --connect-timeout 10 \
-            --max-time 30 \
-            --retry 3 \
-            https://api.github.com/repos/ViRb3/wgcf/releases/latest
-    ); then
+    if ! WGCF_RELEASE_JSON=$(fetch_release_json ViRb3/wgcf latest); then
         error "Failed to fetch WGCF release information."
         exit 1
     fi
 
-    WGCF_VERSION=$(
-        printf '%s\n' "$WGCF_RELEASE_JSON" |
-        sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' |
-        sed -n '1p'
-    )
-    WGCF_VERSION="${WGCF_VERSION#v}"
+    WGCF_TAG=$(release_tag "$WGCF_RELEASE_JSON")
+    WGCF_VERSION="${WGCF_TAG#v}"
 
     if [[ -z "$WGCF_VERSION" ]]; then
         error "Failed to determine latest WGCF version."
@@ -585,12 +779,26 @@ else
 
 fi
 
+if [[ -z "${WGCF_TAG:-}" ]]; then
+    WGCF_TAG="v${WGCF_VERSION}"
+fi
+
+# Always fetch release metadata so the checksum is verified, pinned or not.
+if [[ -z "$WGCF_RELEASE_JSON" ]]; then
+    if ! WGCF_RELEASE_JSON=$(fetch_release_json ViRb3/wgcf "$WGCF_TAG"); then
+        error "Failed to fetch WGCF release information for ${WGCF_TAG}."
+        exit 1
+    fi
+fi
+
 WGCF_ASSET="wgcf_${WGCF_VERSION}_linux_${WGCF_ARCH}"
-WGCF_URL="https://github.com/ViRb3/wgcf/releases/download/v${WGCF_VERSION}/${WGCF_ASSET}"
+WGCF_URL="https://github.com/ViRb3/wgcf/releases/download/${WGCF_TAG}/${WGCF_ASSET}"
 
 # Download
 run_cmd "Downloading WGCF" \
-    wget -q --timeout=30 --tries=3 -O "${TMP_DIR}/wgcf" "$WGCF_URL"
+    curl -fsSL --proto '=https' --tlsv1.2 \
+    --connect-timeout 10 --retry 3 --retry-delay 2 \
+    -o "${TMP_DIR}/wgcf" "$WGCF_URL"
 
 # Verify download
 if [[ ! -s "${TMP_DIR}/wgcf" ]]; then
@@ -598,19 +806,19 @@ if [[ ! -s "${TMP_DIR}/wgcf" ]]; then
     exit 1
 fi
 
-# Verify checksum when release metadata is available.
-if [[ -n "$WGCF_RELEASE_JSON" ]]; then
-    WGCF_DIGEST=$(github_asset_digest "$WGCF_RELEASE_JSON" "$WGCF_ASSET")
-    verify_sha256 "${TMP_DIR}/wgcf" "$WGCF_DIGEST"
-fi
+# Verify checksum
+WGCF_DIGEST=$(github_asset_digest "$WGCF_RELEASE_JSON" "$WGCF_ASSET")
+verify_sha256 "${TMP_DIR}/wgcf" "$WGCF_DIGEST"
 
 # Verify executable format
-if ! file "${TMP_DIR}/wgcf" | grep -q 'ELF'; then
+if ! is_elf_executable "${TMP_DIR}/wgcf"; then
     error "Downloaded WGCF file is not a valid Linux executable."
     exit 1
 fi
 
 # Stage binary beside destination for atomic replacement
+backup_file "$WGCF_BIN"
+
 run_cmd "Preparing WGCF binary" \
     install -m 0755 "${TMP_DIR}/wgcf" "${WGCF_BIN}.new"
 
@@ -629,6 +837,9 @@ section_header "Setting up Cloudflare WARP account"
 
 cd "$CONFIG_DIR"
 
+# Restrict permissions on newly generated keys for this section.
+umask 077
+
 NEW_REGISTRATION=false
 
 if [[ -f wgcf-account.toml ]]; then
@@ -636,19 +847,44 @@ if [[ -f wgcf-account.toml ]]; then
     warn "Existing WARP account detected."
 
     REUSE="${WARP_REUSE:-}"
+    REUSE="${REUSE,,}"
 
     if [[ -z "$REUSE" ]]; then
-        read_tty -rp "Reuse existing account? [Y/n]: " REUSE
+        if have_tty; then
+            read_tty -rp "Reuse existing account? [Y/n]: " REUSE || true
+            REUSE="${REUSE,,}"
+        else
+            info "No terminal available; reusing the existing WARP account."
+            REUSE="yes"
+        fi
     fi
 
-    if [[ "$REUSE" =~ ^[Nn]([Oo])?$ ]]; then
+    case "$REUSE" in
+        ""|y|yes|true|1)
+            REUSE="yes"
+            ;;
+        n|no|false|0)
+            REUSE="no"
+            ;;
+        *)
+            error "Invalid WARP_REUSE: ${REUSE} (expected yes or no)."
+            exit 1
+            ;;
+    esac
+
+    if [[ "$REUSE" == "no" ]]; then
 
         info "Removing old WARP account."
+
+        # Keep a durable copy before deleting the old identity.
+        backup_account
+        backup_file wgcf-account.toml
+        backup_file wgcf-profile.conf
 
         rm -f wgcf-account.toml wgcf-profile.conf
 
         printf '\n'
-        "$WGCF_BIN" register --accept-tos </dev/tty
+        "$WGCF_BIN" register --accept-tos
         printf '\n'
 
         success "New WARP account registered."
@@ -664,7 +900,7 @@ if [[ -f wgcf-account.toml ]]; then
 else
 
     printf '\n'
-    "$WGCF_BIN" register --accept-tos </dev/tty
+    "$WGCF_BIN" register --accept-tos
     printf '\n'
 
     success "WARP account registered."
@@ -690,6 +926,8 @@ STEP="Generating WGCF profile"
 
 section_header "Generating WireGuard profile"
 
+backup_file "$WGCF_PROFILE"
+
 rm -f "$WGCF_PROFILE"
 
 "$WGCF_BIN" generate
@@ -714,52 +952,66 @@ WIREPROXY_RELEASE_JSON=""
 
 if [[ -n "${WIREPROXY_VERSION:-}" ]]; then
 
-    info "Using pinned WireProxy version: ${WIREPROXY_VERSION}"
+    if ! WIREPROXY_VERSION=$(normalize_version "$WIREPROXY_VERSION"); then
+        error "Invalid WIREPROXY_VERSION."
+        exit 1
+    fi
+
+    info "Using pinned WireProxy version: v${WIREPROXY_VERSION}"
 
 else
 
-    if ! WIREPROXY_RELEASE_JSON=$(
-        curl -fsSL \
-            --connect-timeout 10 \
-            --max-time 30 \
-            --retry 3 \
-            https://api.github.com/repos/windtf/wireproxy/releases/latest
-    ); then
+    if ! WIREPROXY_RELEASE_JSON=$(fetch_release_json windtf/wireproxy latest); then
         error "Failed to fetch WireProxy release information."
         exit 1
     fi
 
-    WIREPROXY_VERSION=$(
-        printf '%s\n' "$WIREPROXY_RELEASE_JSON" |
-        sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' |
-        sed -n '1p'
-    )
+    WIREPROXY_TAG=$(release_tag "$WIREPROXY_RELEASE_JSON")
+    WIREPROXY_VERSION="${WIREPROXY_TAG#v}"
 
     if [[ -z "$WIREPROXY_VERSION" ]]; then
         error "Failed to determine latest WireProxy version."
         exit 1
     fi
 
-    info "Latest WireProxy version: ${WIREPROXY_VERSION}"
+    info "Latest WireProxy version: v${WIREPROXY_VERSION}"
 
 fi
 
+if [[ -z "${WIREPROXY_TAG:-}" ]]; then
+    WIREPROXY_TAG="v${WIREPROXY_VERSION}"
+fi
+
+# Always fetch release metadata so the checksum is verified, pinned or not.
+if [[ -z "$WIREPROXY_RELEASE_JSON" ]]; then
+    if ! WIREPROXY_RELEASE_JSON=$(fetch_release_json windtf/wireproxy "$WIREPROXY_TAG"); then
+        error "Failed to fetch WireProxy release information for ${WIREPROXY_TAG}."
+        exit 1
+    fi
+fi
+
 WIREPROXY_ASSET="wireproxy_${WIREPROXY_ARCH}.tar.gz"
-WIREPROXY_URL="https://github.com/windtf/wireproxy/releases/download/${WIREPROXY_VERSION}/${WIREPROXY_ASSET}"
+WIREPROXY_URL="https://github.com/windtf/wireproxy/releases/download/${WIREPROXY_TAG}/${WIREPROXY_ASSET}"
 
 mkdir -p "${TMP_DIR}/wireproxy"
 
 run_cmd "Downloading WireProxy" \
-    wget -q --timeout=30 --tries=3 -O "${TMP_DIR}/wireproxy.tar.gz" "$WIREPROXY_URL"
+    curl -fsSL --proto '=https' --tlsv1.2 \
+    --connect-timeout 10 --retry 3 --retry-delay 2 \
+    -o "${TMP_DIR}/wireproxy.tar.gz" "$WIREPROXY_URL"
 
-# Verify checksum when release metadata is available.
-if [[ -n "$WIREPROXY_RELEASE_JSON" ]]; then
-    WIREPROXY_DIGEST=$(github_asset_digest "$WIREPROXY_RELEASE_JSON" "$WIREPROXY_ASSET")
-    verify_sha256 "${TMP_DIR}/wireproxy.tar.gz" "$WIREPROXY_DIGEST"
+# Verify download
+if [[ ! -s "${TMP_DIR}/wireproxy.tar.gz" ]]; then
+    error "WireProxy download failed or produced an empty file."
+    exit 1
 fi
 
+# Verify checksum
+WIREPROXY_DIGEST=$(github_asset_digest "$WIREPROXY_RELEASE_JSON" "$WIREPROXY_ASSET")
+verify_sha256 "${TMP_DIR}/wireproxy.tar.gz" "$WIREPROXY_DIGEST"
+
 run_cmd "Extracting WireProxy" \
-    tar --no-same-owner -xzf "${TMP_DIR}/wireproxy.tar.gz" -C "${TMP_DIR}/wireproxy"
+    tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/wireproxy.tar.gz" -C "${TMP_DIR}/wireproxy"
 
 WIREPROXY_FOUND=$(
     find "${TMP_DIR}/wireproxy" -type f -name wireproxy -print -quit
@@ -770,12 +1022,14 @@ if [[ -z "$WIREPROXY_FOUND" ]]; then
     exit 1
 fi
 
-if ! file "$WIREPROXY_FOUND" | grep -q 'ELF'; then
+if ! is_elf_executable "$WIREPROXY_FOUND"; then
     error "Downloaded WireProxy file is not a valid Linux executable."
     exit 1
 fi
 
 # Stage beside the destination so the final replacement is atomic.
+backup_file "$WIREPROXY_BIN"
+
 run_cmd "Installing WireProxy binary" \
     install -m 0755 "$WIREPROXY_FOUND" "${WIREPROXY_BIN}.new"
 
@@ -790,26 +1044,22 @@ success "WireProxy installed."
 # --------------------------
 STEP="Extracting WireGuard profile parameters"
 
-cd "$CONFIG_DIR"
-
 PRIVATE_KEY=$(
     sed -n 's/^[[:space:]]*PrivateKey[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' \
         "$WGCF_PROFILE" | sed -n '1p'
 )
 
-ADDRESS_LINE=$(
-    sed -n 's/^[[:space:]]*Address[[:space:]]*=[[:space:]]*//p' "$WGCF_PROFILE" |
-    sed -n '1p'
+ADDRESS_LINES=$(
+    sed -n 's/^[[:space:]]*Address[[:space:]]*=[[:space:]]*//p' "$WGCF_PROFILE"
 )
 
-read -ra ADDRESS_TOKENS <<< "$ADDRESS_LINE"
+read -ra ADDRESS_TOKENS <<< "$(printf '%s' "$ADDRESS_LINES" | tr ',\n' '  ')"
 
 ADDRESS=""
+IPV4_CIDR='^((25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})/([0-9]|[12][0-9]|3[0-2])$'
 
 for token in "${ADDRESS_TOKENS[@]}"; do
-    token="${token%,}"
-
-    if [[ "$token" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+    if [[ "$token" =~ $IPV4_CIDR ]]; then
         ADDRESS="$token"
         break
     fi
@@ -841,7 +1091,7 @@ STEP="Creating WireProxy backend configuration"
 
 section_header "Creating IPv4-only WireProxy config"
 
-cat > "$WIREPROXY_CONFIG" <<EOF
+cat > "${WIREPROXY_CONFIG}.new" <<EOF
 [Interface]
 PrivateKey = ${PRIVATE_KEY}
 Address = ${ADDRESS}
@@ -858,8 +1108,8 @@ PersistentKeepalive = 25
 BindAddress = 127.0.0.1:${SOCKS_PORT}
 EOF
 
-chmod 600 "$WIREPROXY_CONFIG"
-chown nobody:nogroup "$WIREPROXY_CONFIG"
+chmod 640 "${WIREPROXY_CONFIG}.new"
+chown root:"$WIREPROXY_USER" "${WIREPROXY_CONFIG}.new"
 
 success "WireProxy configuration created."
 
@@ -870,21 +1120,24 @@ STEP="Generating persistent health watcher"
 
 section_header "Creating tunnel health watcher"
 
-cat > "$HEALTH_CHECK_SCRIPT" <<EOF
+cat > "${HEALTH_CHECK_SCRIPT}.new" <<EOF
 #!/usr/bin/env bash
 
 set -u
 
 SOCKS_PORT="${SOCKS_PORT}"
 CHECK_URL="https://www.cloudflare.com/cdn-cgi/trace"
+INTERVAL=60
+MAX_INTERVAL=600
+FAILURES=0
 
 check_warp() {
     local response
 
-    response=\$(curl -fsS \
-        --connect-timeout 3 \
-        --max-time 8 \
-        --socks5-hostname "127.0.0.1:\${SOCKS_PORT}" \
+    response=\$(curl -fsS \\
+        --connect-timeout 3 \\
+        --max-time 8 \\
+        --socks5-hostname "127.0.0.1:\${SOCKS_PORT}" \\
         "\${CHECK_URL}" 2>/dev/null) || return 1
 
     grep -qxE 'warp=(on|plus)' <<< "\$response"
@@ -895,55 +1148,84 @@ if [[ "\${1:-}" == "--check" ]]; then
     exit \$?
 fi
 
-log_failure() {
+log() {
     logger -p daemon.warning -t wireproxy-watcher "\$1"
+}
+
+log_err() {
+    logger -p daemon.err -t wireproxy-watcher "\$1"
 }
 
 while true; do
 
-    if ! check_warp; then
+    if check_warp; then
 
-        log_failure "WARP health check failed. Restarting WireProxy."
+        FAILURES=0
+        INTERVAL=60
 
-        systemctl reset-failed wireproxy.service >/dev/null 2>&1 || true
+    else
 
-        if ! systemctl restart wireproxy; then
+        FAILURES=\$((FAILURES + 1))
 
-            log_failure "Failed to restart WireProxy."
+        if (( FAILURES >= 3 )); then
 
-        else
+            log "WARP health check failed \${FAILURES} times. Restarting WireProxy."
 
-            RECOVERED=false
+            if systemctl restart wireproxy; then
 
-            for attempt in {1..3}; do
+                RECOVERED=false
 
-                sleep 3
+                for _ in {1..5}; do
 
-                if check_warp; then
-                    RECOVERED=true
-                    break
+                    sleep 3
+
+                    if check_warp; then
+                        RECOVERED=true
+                        break
+                    fi
+
+                done
+
+                if [[ "\$RECOVERED" == true ]]; then
+
+                    FAILURES=0
+                    INTERVAL=60
+
+                else
+
+                    log_err "WARP connection remains unhealthy after restart."
+
+                    INTERVAL=\$(( INTERVAL * 2 ))
+                    (( INTERVAL > MAX_INTERVAL )) && INTERVAL=\$MAX_INTERVAL
+
                 fi
 
-            done
+            else
 
-            if [[ "\$RECOVERED" == false ]]; then
+                log_err "Failed to restart WireProxy."
 
-                logger -p daemon.err -t wireproxy-watcher \
-                    "WARP connection remains unhealthy after restart."
+                INTERVAL=\$(( INTERVAL * 2 ))
+                (( INTERVAL > MAX_INTERVAL )) && INTERVAL=\$MAX_INTERVAL
 
             fi
+
+            FAILURES=0
 
         fi
 
     fi
 
-    sleep 60
+    sleep "\$INTERVAL"
 
 done
 EOF
 
-chmod 755 "$HEALTH_CHECK_SCRIPT"
-chown root:root "$HEALTH_CHECK_SCRIPT"
+chmod 755 "${HEALTH_CHECK_SCRIPT}.new"
+chown root:root "${HEALTH_CHECK_SCRIPT}.new"
+mv -f "${HEALTH_CHECK_SCRIPT}.new" "$HEALTH_CHECK_SCRIPT"
+
+# Restore the default umask after generating secrets.
+umask 022
 
 success "Persistent health watcher created."
 
@@ -954,12 +1236,18 @@ STEP="Validating WireProxy configuration"
 
 section_header "Validating configuration"
 
-if ! "$WIREPROXY_BIN" -c "$WIREPROXY_CONFIG" -n \
-    >/dev/null 2>&1; then
+if ! VALIDATION_OUTPUT=$("$WIREPROXY_BIN" -c "${WIREPROXY_CONFIG}.new" -n 2>&1); then
 
-    error "Generated WireProxy configuration is invalid."
+    error "Generated WireProxy configuration is invalid:"
+    printf '%s\n' "$VALIDATION_OUTPUT"
     exit 1
 fi
+
+backup_file "$WIREPROXY_CONFIG"
+mv -f "${WIREPROXY_CONFIG}.new" "$WIREPROXY_CONFIG"
+
+# wireproxy.conf now holds the key; drop the intermediate profile copy.
+rm -f "$WGCF_PROFILE"
 
 success "WireProxy configuration validated."
 
@@ -970,7 +1258,10 @@ STEP="Deploying WireProxy systemd service"
 
 section_header "Creating WireProxy service"
 
-cat > "$SERVICE_FILE" <<EOF
+backup_file "$SERVICE_FILE"
+backup_file "$WATCHER_SERVICE"
+
+cat > "${SERVICE_FILE}.new" <<EOF
 [Unit]
 Description=WireProxy WARP connection
 Wants=network-online.target
@@ -981,8 +1272,8 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-User=nobody
-Group=nogroup
+User=${WIREPROXY_USER}
+Group=${WIREPROXY_USER}
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -990,19 +1281,28 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 RestrictNamespaces=true
 RestrictRealtime=true
+RestrictSUIDSGID=true
 LockPersonality=true
 CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallFilter=@system-service
+SystemCallArchitectures=native
+ProcSubset=pid
+ProtectProc=invisible
+UMask=0077
 
 ExecStart=${WIREPROXY_BIN} -c ${WIREPROXY_CONFIG}
 
 Restart=always
 RestartSec=5
+TimeoutStopSec=10
 
 LimitNOFILE=1048576
 
@@ -1010,25 +1310,45 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 EOF
 
+chmod 644 "${SERVICE_FILE}.new"
+mv -f "${SERVICE_FILE}.new" "$SERVICE_FILE"
+
 # --------------------------
 # Create persistent watcher systemd service
 # --------------------------
 STEP="Deploying health watcher systemd service"
 
-cat > "$WATCHER_SERVICE" <<EOF
+cat > "${WATCHER_SERVICE}.new" <<EOF
 [Unit]
 Description=WireProxy WARP Health Watcher
 Wants=network-online.target wireproxy.service
 After=network-online.target wireproxy.service
+
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=root
 ExecStart=${HEALTH_CHECK_SCRIPT}
 
-Restart=on-failure
-RestartSec=5
+Restart=always
+RestartSec=10
 TimeoutStopSec=10
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
 
 StandardOutput=null
 StandardError=journal
@@ -1040,22 +1360,17 @@ EOF
 # Remove obsolete timer-based watcher.
 rm -f "$WATCHER_TIMER"
 
-# Unit files are created under umask 077; restore conventional permissions.
-chmod 644 "$SERVICE_FILE" "$WATCHER_SERVICE"
+chmod 644 "${WATCHER_SERVICE}.new"
+mv -f "${WATCHER_SERVICE}.new" "$WATCHER_SERVICE"
 
 # --------------------------
 # Reload and enable services
 # --------------------------
-STEP="Enabling systemd services"
+STEP="Reloading systemd units"
 
-section_header "Enabling background services"
+section_header "Reloading background services"
 
 run_cmd "Reloading systemd daemon" systemctl daemon-reload
-
-run_cmd "Enabling WireProxy service" systemctl enable wireproxy.service
-
-run_cmd "Enabling persistent health watcher" \
-    systemctl enable wireproxy-watcher.service
 
 # --------------------------
 # Final startup and validation
@@ -1070,20 +1385,22 @@ if systemctl start wireproxy.service; then
     echo -e "${GREEN}Started${RESET}"
 else
     echo -e "${RED}Failed${RESET}"
+    error "Failed to start WireProxy service."
+    exit 1
 fi
 
 info "Waiting for WARP tunnel connectivity..."
 
 VALIDATED=false
 
-for attempt in {1..12}; do
+for attempt in {1..20}; do
 
     if "$HEALTH_CHECK_SCRIPT" --check; then
         VALIDATED=true
         break
     fi
 
-    if [[ "$attempt" -lt 12 ]]; then
+    if [[ "$attempt" -lt 20 ]]; then
         sleep 3
     fi
 
@@ -1105,6 +1422,14 @@ fi
 
 success "WARP tunnel connectivity verified."
 
+# Enable only after the tunnel has been verified.
+STEP="Enabling systemd services"
+
+run_cmd "Enabling WireProxy service" systemctl enable wireproxy.service
+
+run_cmd "Enabling persistent health watcher" \
+    systemctl enable wireproxy-watcher.service
+
 # --------------------------
 # Start persistent watcher
 # --------------------------
@@ -1120,10 +1445,15 @@ fi
 
 success "Persistent health watcher is active."
 
+INSTALL_COMPLETE=true
+
 # --------------------------
 # Final output
 # --------------------------
 STEP="Finalizing installation"
+
+printf 'wgcf=%s\nwireproxy=%s\n' "$WGCF_VERSION" "$WIREPROXY_VERSION" > "$MARKER_FILE" 2>/dev/null || true
+chmod 644 "$MARKER_FILE" 2>/dev/null || true
 
 clear_screen
 line
@@ -1147,10 +1477,10 @@ echo -e "${WHITE}${BOLD}Service Status${RESET}"
 echo
 
 printf '  %sWireProxy:%s ' "$CYAN" "$RESET"
-systemctl is-active wireproxy.service
+systemctl is-active wireproxy.service || true
 
 printf '  %sWatcher:%s   ' "$CYAN" "$RESET"
-systemctl is-active wireproxy-watcher.service
+systemctl is-active wireproxy-watcher.service || true
 
 echo
 line

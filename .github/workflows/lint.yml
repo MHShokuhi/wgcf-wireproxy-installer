@@ -4,11 +4,15 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   shell:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install ShellCheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
@@ -17,5 +21,14 @@ jobs:
         run: bash -n install.sh
 
       - name: ShellCheck
-        # Raise to --severity=warning once the script is clean at that level.
-        run: shellcheck --severity=error install.sh
+        run: shellcheck --severity=warning install.sh
+
+      - name: Check generated watcher script
+        run: |
+          awk '/^cat > .*HEALTH_CHECK_SCRIPT.*\.new/ { capture = 1; next }
+               capture && /^EOF$/ { capture = 0 }
+               capture' install.sh |
+            sed -e 's/\\\\/\\/g' -e 's/\\\$/$/g' -e 's/^SOCKS_PORT=.*/SOCKS_PORT=40000/' \
+            > watcher.sh
+          bash -n watcher.sh
+          shellcheck --severity=warning watcher.sh
